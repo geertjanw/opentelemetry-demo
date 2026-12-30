@@ -224,13 +224,17 @@ func recordSpanError(span trace.Span, err error, code codes.Code) {
 // status code (e.g. "NOT_FOUND"), matching rpc.response.status_code as
 // emitted by otelgrpc.
 func canonicalGRPCCode(code codes.Code) string {
-	name := code.String()
+	if code == codes.Canceled {
+		return "CANCELLED" // canonical gRPC spelling; Go names it Canceled
+	}
 	var b strings.Builder
-	for i, r := range name {
-		if i > 0 && r >= 'A' && r <= 'Z' {
+	var prev rune
+	for _, r := range code.String() {
+		if prev >= 'a' && prev <= 'z' && r >= 'A' && r <= 'Z' {
 			b.WriteByte('_')
 		}
 		b.WriteRune(r)
+		prev = r
 	}
 	return strings.ToUpper(b.String())
 }
