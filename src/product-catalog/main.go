@@ -11,10 +11,12 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -61,6 +63,15 @@ import (
 type productCatalog struct {
 	pb.UnimplementedProductCatalogServiceServer
 }
+
+// Sentinel errors returned by the data-access helpers so the gRPC handlers can
+// map them to the right status code. errProductNotFound is a client-side
+// condition (NOT_FOUND) and must not mark the server span as failed.
+var (
+	errDBNotInitialized      = errors.New("database connection not initialized")
+	errProductNotFound       = errors.New("product not found")
+	errProductCatalogFailure = errors.New("Error: Product Catalog Fail Feature Flag Enabled")
+)
 
 var (
 	logger            *slog.Logger
@@ -147,9 +158,14 @@ func initDatabase() error {
 		return fmt.Errorf("DB_CONNECTION_STRING environment variable not set")
 	}
 
-	dbAttrs := otelsql.WithAttributes(
-		append(otelsql.AttributesFromDSN(connStr), semconv.DBSystemNamePostgreSQL)...,
-	)
+	// AttributesFromDSN only yields server.address and server.port, so add
+	// db.system.name and, when the DSN names a database, db.namespace
+	// (conditionally required by the database semantic conventions).
+	dbAttrList := append(otelsql.AttributesFromDSN(connStr), semconv.DBSystemNamePostgreSQL)
+	if dbName := dbNamespaceFromDSN(connStr); dbName != "" {
+		dbAttrList = append(dbAttrList, semconv.DBNamespace(dbName))
+	}
+	dbAttrs := otelsql.WithAttributes(dbAttrList...)
 
 	var err error
 	db, err = otelsql.Open("postgres", connStr,
@@ -175,6 +191,48 @@ func initDatabase() error {
 
 	logger.Info("Database connection established")
 	return nil
+}
+
+// dbNamespaceFromDSN returns the database name from a PostgreSQL connection
+// string, in either URL form (postgres://user:pass@host/dbname?...) or
+// key/value form (host=... dbname=...). It returns "" when none is set.
+func dbNamespaceFromDSN(dsn string) string {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		return strings.TrimPrefix(u.Path, "/")
+	}
+	for _, field := range strings.Fields(dsn) {
+		if k, v, ok := strings.Cut(field, "="); ok && k == "dbname" {
+			return strings.Trim(v, "'")
+		}
+	}
+	return ""
+}
+
+// recordSpanError records err on span following the OpenTelemetry
+// recording-errors conventions: an exception event, span status Error and
+// error.type set to the canonical gRPC status code the RPC fails with. Call it
+// only for codes that are server errors per the gRPC semantic conventions
+// (e.g. INTERNAL); client-side outcomes such as NOT_FOUND leave the span
+// status unset.
+func recordSpanError(span trace.Span, err error, code codes.Code) {
+	span.RecordError(err)
+	span.SetStatus(otelcodes.Error, err.Error())
+	span.SetAttributes(semconv.ErrorTypeKey.String(canonicalGRPCCode(code)))
+}
+
+// canonicalGRPCCode returns the canonical upper-snake-case name of a gRPC
+// status code (e.g. "NOT_FOUND"), matching rpc.response.status_code as
+// emitted by otelgrpc.
+func canonicalGRPCCode(code codes.Code) string {
+	name := code.String()
+	var b strings.Builder
+	for i, r := range name {
+		if i > 0 && r >= 'A' && r <= 'Z' {
+			b.WriteByte('_')
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToUpper(b.String())
 }
 
 func main() {
@@ -293,7 +351,7 @@ func main() {
 
 func loadProductsFromDB(ctx context.Context) ([]*pb.Product, error) {
 	if db == nil {
-		return nil, fmt.Errorf("database connection not initialized")
+		return nil, errDBNotInitialized
 	}
 
 	// Query all products with categories
@@ -318,7 +376,7 @@ func loadProductsFromDB(ctx context.Context) ([]*pb.Product, error) {
 
 func searchProductsFromDB(ctx context.Context, query string) ([]*pb.Product, error) {
 	if db == nil {
-		return nil, fmt.Errorf("database connection not initialized")
+		return nil, errDBNotInitialized
 	}
 
 	// Query products matching search query in name or description
@@ -345,7 +403,7 @@ func searchProductsFromDB(ctx context.Context, query string) ([]*pb.Product, err
 
 func getProductFromDB(ctx context.Context, productID string) (*pb.Product, error) {
 	if db == nil {
-		return nil, fmt.Errorf("database connection not initialized")
+		return nil, errDBNotInitialized
 	}
 
 	// Query single product by ID
@@ -361,8 +419,8 @@ func getProductFromDB(ctx context.Context, productID string) (*pb.Product, error
 	var nanos int32
 
 	if err := row.Scan(&id, &name, &description, &picture, &currencyCode, &units, &nanos, &categoriesStr); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("product not found")
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errProductNotFound
 		}
 		return nil, fmt.Errorf("failed to scan product row: %w", err)
 	}
@@ -445,7 +503,8 @@ func (p *productCatalog) ListProducts(ctx context.Context, req *pb.Empty) (*pb.L
 
 	products, err := loadProductsFromDB(ctx)
 	if err != nil {
-		span.SetStatus(otelcodes.Error, err.Error())
+		recordSpanError(span, err, codes.Internal)
+		logger.LogAttrs(ctx, slog.LevelError, "Failed to load products", slog.Any("error", err))
 		return nil, status.Errorf(codes.Internal, "failed to load products: %v", err)
 	}
 
@@ -478,20 +537,34 @@ func (p *productCatalog) GetProduct(ctx context.Context, req *pb.GetProductReque
 	// GetProduct will fail on a specific set of products, at a configurable
 	// rate, when the productCatalogFailure feature flag is enabled.
 	if p.checkProductFailure(ctx, productId) {
-		msg := "Error: Product Catalog Fail Feature Flag Enabled"
-		span.SetStatus(otelcodes.Error, msg)
-		return nil, status.Error(codes.Internal, msg)
+		recordSpanError(span, errProductCatalogFailure, codes.Internal)
+		logger.LogAttrs(ctx, slog.LevelError, errProductCatalogFailure.Error(),
+			slog.String("demo.product.id", productId),
+		)
+		return nil, status.Error(codes.Internal, errProductCatalogFailure.Error())
 	}
 
 	found, err := getProductFromDB(ctx, productId)
-	if err != nil {
+	if errors.Is(err, errProductNotFound) {
+		// NOT_FOUND is a client-side outcome, not a server failure: per the
+		// gRPC semantic conventions the server span status stays unset.
+		// otelgrpc records rpc.response.status_code=NOT_FOUND on the span.
 		msg := fmt.Sprintf("Product Not Found: %s", productId)
-		span.SetStatus(otelcodes.Error, msg)
+		logger.LogAttrs(ctx, slog.LevelWarn, msg, slog.String("demo.product.id", productId))
 		return nil, status.Error(codes.NotFound, msg)
+	}
+	if err != nil {
+		// Any other lookup failure (database unavailable, scan error) is a
+		// server error and must not be reported to the caller as NOT_FOUND.
+		recordSpanError(span, err, codes.Internal)
+		logger.LogAttrs(ctx, slog.LevelError, "Failed to get product",
+			slog.String("demo.product.id", productId),
+			slog.Any("error", err),
+		)
+		return nil, status.Errorf(codes.Internal, "failed to get product %s: %v", productId, err)
 	}
 
 	span.SetAttributes(
-		attribute.String("demo.product.id", productId),
 		attribute.String("demo.product.name", found.Name),
 	)
 
@@ -510,7 +583,8 @@ func (p *productCatalog) SearchProducts(ctx context.Context, req *pb.SearchProdu
 
 	result, err := searchProductsFromDB(ctx, req.Query)
 	if err != nil {
-		span.SetStatus(otelcodes.Error, err.Error())
+		recordSpanError(span, err, codes.Internal)
+		logger.LogAttrs(ctx, slog.LevelError, "Failed to search products", slog.Any("error", err))
 		return nil, status.Errorf(codes.Internal, "failed to search products: %v", err)
 	}
 
